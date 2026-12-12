@@ -137,7 +137,9 @@ defmodule FLAME.Pool do
           `:max_concurrency`, the older runner on a tie. Work fills one runner before
           the next, so a lightly used runner stops taking new work and can drain and
           idle down. An empty `:min` runner, or one booted by `grow/2`, is chosen
-          last, so it can stay empty while older runners have room.
+          last, so it can stay empty while older runners have room. With an
+          `:infinity` `:max_concurrency` every runner has room, so all work goes to
+          the oldest runner.
 
       Either way, when no runner has room the pool boots another runner up to
       `:max`, or the caller waits, as before. The same choice is made for a new
@@ -1281,10 +1283,12 @@ defmodule FLAME.Pool do
     serve_waiting_on_new_runner(new_state, runner)
   end
 
-  # A `:pack` pool serves each waiting caller through `select_runner/1`, so the
-  # callers go to the fullest runner with room, which may be an older runner that
-  # freed a slot rather than the new one. The runner is chosen before the caller
-  # is popped, so a caller is never taken off the queue without a runner to go to.
+  # A `:pack` pool serves each waiting caller through `select_runner/1`, the same
+  # choice as every other checkout. Today the new runner is the only one with
+  # room here: callers wait only when every runner is full, and a freed slot goes
+  # straight to a waiter. Going through the selector keeps that true should an
+  # older runner ever have room. The runner is chosen before the caller is
+  # popped, so a caller is never taken off the queue without a runner to go to.
   defp serve_waiting_on_new_runner(%Pool{placement: :pack} = state, _runner) do
     with %RunnerState{} = runner <- select_runner(state),
          {%WaitingState{} = next, state} <- pop_next_waiting_caller(state) do

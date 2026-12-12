@@ -109,6 +109,13 @@ defmodule FLAME.PoolPlacementTest do
     end
   end
 
+  describe "start under a supervisor" do
+    test "a bad placement fails the start", config do
+      assert {:error, _} =
+               start_supervised({Pool, name: config.test, min: 0, max: 1, placement: :fill})
+    end
+  end
+
   describe ":pack" do
     # The issue's table, at a limit of 4 rather than 500:
     # 500, 450, 50 -> the second; 499, 450, 50 -> the first; 500, 500, 50 -> the third.
@@ -166,6 +173,27 @@ defmodule FLAME.PoolPlacementTest do
       assert runner_of(pool_pid, place(config)) == 3
     end
 
+    # Map order usually matches boot order, so the join order is reversed
+    # against it here: the tie must be broken by `seq`, not by iteration.
+    @tag runner: [min: 3, max: 3, max_concurrency: 4, placement: :pack]
+    test "a tie is broken by join order, not map order", %{pool_pid: pool_pid} = config do
+      :sys.replace_state(pool_pid, fn state ->
+        refs = state.runners |> Map.keys() |> Enum.sort()
+
+        runners =
+          refs
+          |> Enum.with_index()
+          |> Map.new(fn {ref, i} -> {ref, %{state.runners[ref] | seq: length(refs) - i}} end)
+
+        %{state | runners: runners}
+      end)
+
+      # the first runner in map order is now the newest
+      assert (:sys.get_state(pool_pid).runners |> Map.values() |> hd()).seq == 3
+
+      assert runner_of(pool_pid, place(config)) == 1
+    end
+
     @tag runner: [min: 3, max: 3, max_concurrency: 4, placement: :pack]
     test "a tie among all runners goes to the oldest", %{pool_pid: pool_pid} = config do
       assert counts(pool_pid) == [0, 0, 0]
@@ -190,7 +218,7 @@ defmodule FLAME.PoolPlacementTest do
 
       # the new runner takes two; the third caller waits, the pool being at max
       wait_for(fn -> counts(pool_pid) == [2, 2] end)
-      assert FLAME.Queue.size(:sys.get_state(pool_pid).waiting) == 1
+      wait_for(fn -> FLAME.Queue.size(:sys.get_state(pool_pid).waiting) == 1 end)
 
       release(pool_pid, hd(first))
       placed = Enum.map(tasks, &Task.await/1)
@@ -207,18 +235,69 @@ defmodule FLAME.PoolPlacementTest do
     end
 
     @tag runner: [min: 3, max: 3, max_concurrency: 4, placement: :pack]
-    test "a runner that goes down is skipped and the pool keeps placing",
+    test "the fullest runner goes down: the next fullest with room takes the placement",
          %{pool_pid: pool_pid} = config do
-      shape(config, pool_pid, 4, [4, 3, 1])
+      shape(config, pool_pid, 4, [2, 3, 1])
 
-      # the runner the next placement would take goes down
+      # the runner the next placement would take goes down; :spread would pick 3
       state = :sys.get_state(pool_pid)
       %{pid: victim} = state.runners |> Map.values() |> Enum.find(&(&1.seq == 2))
       Process.exit(victim, :kill)
       wait_for(fn -> map_size(:sys.get_state(pool_pid).runners) == 2 end)
 
       assert Process.whereis(config.test) == pool_pid
-      assert runner_of(pool_pid, place(config)) == 3
+      assert runner_of(pool_pid, place(config)) == 1
+    end
+
+    @tag runner: [
+           min: 1,
+           max: 2,
+           max_concurrency: 1,
+           placement: :pack,
+           on_grow_start: &__MODULE__.slow_grow_start/1
+         ]
+    test "a runner goes down while a caller waits on a pending boot: the caller is served",
+         %{pool_pid: pool_pid} = config do
+      place(config)
+      assert counts(pool_pid) == [1]
+
+      test_pid = self()
+      task = Task.async(fn -> place(config, test_pid) end)
+      wait_for(fn -> FLAME.Queue.size(:sys.get_state(pool_pid).waiting) == 1 end)
+
+      %{pid: victim} = :sys.get_state(pool_pid).runners |> Map.values() |> hd()
+      Process.exit(victim, :kill)
+
+      child = Task.await(task)
+      assert runner_of(pool_pid, child) == 2
+      assert Process.whereis(config.test) == pool_pid
+    end
+
+    # Forced, since the pool never reaches this state on its own today: an older
+    # runner with room while a caller waits on a pending boot. The caller still
+    # goes to the fullest runner with room, not to the new one.
+    @tag runner: [
+           min: 1,
+           max: 2,
+           max_concurrency: 2,
+           placement: :pack,
+           on_grow_start: &__MODULE__.slow_grow_start/1
+         ]
+    test "a runner coming up serves its waiting callers through the same choice",
+         %{pool_pid: pool_pid} = config do
+      for _ <- 1..2, do: place(config)
+
+      test_pid = self()
+      task = Task.async(fn -> place(config, test_pid) end)
+      wait_for(fn -> FLAME.Queue.size(:sys.get_state(pool_pid).waiting) == 1 end)
+
+      # runner 1 shows a free slot without serving the waiter
+      :sys.replace_state(pool_pid, fn state ->
+        runners = Map.new(state.runners, fn {ref, r} -> {ref, %{r | count: r.count - 1}} end)
+        %{state | runners: runners}
+      end)
+
+      assert runner_of(pool_pid, Task.await(task)) == 1
     end
   end
 
