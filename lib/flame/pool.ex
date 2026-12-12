@@ -1,7 +1,10 @@
 defmodule FLAME.Pool.RunnerState do
   @moduledoc false
 
-  defstruct count: nil, pid: nil, monitor_ref: nil
+  # `seq` is the order the runner joined the pool in, so a `:pack` pool can break
+  # a tie in favour of the older runner. Monitor refs and map order say nothing
+  # about age.
+  defstruct count: nil, pid: nil, monitor_ref: nil, seq: nil
 end
 
 defmodule FLAME.Pool.WaitingState do
@@ -47,6 +50,7 @@ defmodule FLAME.Pool do
   @idle_shutdown_after 30_000
   @async_boot_debounce 1_000
   @max_restore_delay 60_000
+  @placements [:spread, :pack]
 
   defstruct name: nil,
             runner_sup: nil,
@@ -59,6 +63,8 @@ defmodule FLAME.Pool do
             min: nil,
             max: nil,
             max_concurrency: nil,
+            placement: :spread,
+            runner_seq: 0,
             callers: %{},
             waiting: Queue.new(),
             runners: %{},
@@ -121,6 +127,22 @@ defmodule FLAME.Pool do
 
     * `:max_concurrency` - The maximum number of concurrent executions per runner before
       booting new runners or queueing calls. Defaults to `100`.
+
+    * `:placement` - How a checkout picks among the runners that have room. One of:
+
+        * `:spread` - the runner with the fewest checkouts. Work is spread evenly
+          over every runner. The default.
+
+        * `:pack` - the runner with the most checkouts that is still below
+          `:max_concurrency`, the older runner on a tie. Work fills one runner before
+          the next, so a lightly used runner stops taking new work and can drain and
+          idle down. An empty `:min` runner, or one booted by `grow/2`, is chosen
+          last, so it can stay empty while older runners have room.
+
+      Either way, when no runner has room the pool boots another runner up to
+      `:max`, or the caller waits, as before. The same choice is made for a new
+      checkout, for a waiting caller served when a checkout ends, and for waiting
+      callers served when a new runner comes up.
 
     * `:single_use` - if `true`, runners will be terminated after each call completes.
       Defaults `false`.
@@ -276,8 +298,16 @@ defmodule FLAME.Pool do
       :on_grow_end,
       :on_shrink,
       :code_sync,
-      :track_resources
+      :track_resources,
+      :placement
     ])
+
+    placement = Keyword.get(opts, :placement, :spread)
+
+    unless placement in @placements do
+      raise ArgumentError,
+            "expected :placement to be one of #{inspect(@placements)}, got: #{inspect(placement)}"
+    end
 
     Keyword.validate!(opts[:code_sync] || [], [
       :get_path,
@@ -496,6 +526,7 @@ defmodule FLAME.Pool do
           Keyword.get(opts, :min_idle_shutdown_after, :infinity) == :infinity and
           not Keyword.get(opts, :single_use, false),
       max_concurrency: Keyword.get(opts, :max_concurrency, @default_max_concurrency),
+      placement: Keyword.get(opts, :placement, :spread),
       on_min_short: opts[:on_min_short],
       on_grow_start: opts[:on_grow_start],
       on_grow_end: opts[:on_grow_end],
@@ -615,13 +646,31 @@ defmodule FLAME.Pool do
     Queue.size(waiting)
   end
 
-  defp min_runner(state) do
+  # The runner the next checkout goes to, or `nil` when no runner has room.
+  #
+  # `:spread` is upstream's rule, unchanged: the runner with the fewest checkouts,
+  # if it has room.
+  #
+  # `:pack` filters to the runners with room first, then takes the fullest, the
+  # older runner on a tie. Taking the fullest without the filter would pick a
+  # full runner while another had room.
+  #
+  # `count < :infinity` holds for any count (a number sorts before an atom), so
+  # with an `:infinity` `:max_concurrency` every runner has room.
+  defp select_runner(%Pool{placement: :spread} = state) do
     if map_size(state.runners) == 0 do
       nil
     else
       {_ref, min} = Enum.min_by(state.runners, fn {_, %RunnerState{count: count}} -> count end)
-      min
+      if min.count < state.max_concurrency, do: min
     end
+  end
+
+  defp select_runner(%Pool{placement: :pack} = state) do
+    state.runners
+    |> Map.values()
+    |> Enum.filter(&(&1.count < state.max_concurrency))
+    |> Enum.min_by(&{-&1.count, &1.seq}, fn -> nil end)
   end
 
   defp await_downs(child_pids) do
@@ -709,12 +758,12 @@ defmodule FLAME.Pool do
   end
 
   defp checkout_runner(%Pool{} = state, deadline, from, monitor_ref \\ nil) do
-    min_runner = min_runner(state)
+    runner = select_runner(state)
     runner_count = runner_count(state)
 
     cond do
-      min_runner && min_runner.count < state.max_concurrency ->
-        reply_runner_checkout(state, min_runner, from, monitor_ref)
+      runner ->
+        reply_runner_checkout(state, runner, from, monitor_ref)
 
       runner_count < state.max ->
         if state.async_boot_timer ||
@@ -1041,8 +1090,15 @@ defmodule FLAME.Pool do
 
   defp put_runner(%Pool{} = state, pid) when is_pid(pid) do
     ref = Process.monitor(pid)
-    runner = %RunnerState{count: 0, pid: pid, monitor_ref: ref}
-    new_state = %{state | runners: Map.put(state.runners, runner.monitor_ref, runner)}
+    seq = state.runner_seq + 1
+    runner = %RunnerState{count: 0, pid: pid, monitor_ref: ref, seq: seq}
+
+    new_state = %{
+      state
+      | runners: Map.put(state.runners, runner.monitor_ref, runner),
+        runner_seq: seq
+    }
+
     {runner, new_state}
   end
 
@@ -1222,6 +1278,26 @@ defmodule FLAME.Pool do
     new_state = maybe_on_grow_end(new_state, task_pid, :ok, boot_reason)
     new_state = new_state |> reply_grower(ref, {:ok, pid}) |> settle_restore(ref, :ok)
 
+    serve_waiting_on_new_runner(new_state, runner)
+  end
+
+  # A `:pack` pool serves each waiting caller through `select_runner/1`, so the
+  # callers go to the fullest runner with room, which may be an older runner that
+  # freed a slot rather than the new one. The runner is chosen before the caller
+  # is popped, so a caller is never taken off the queue without a runner to go to.
+  defp serve_waiting_on_new_runner(%Pool{placement: :pack} = state, _runner) do
+    with %RunnerState{} = runner <- select_runner(state),
+         {%WaitingState{} = next, state} <- pop_next_waiting_caller(state) do
+      state
+      |> reply_runner_checkout(runner, next.from, next.monitor_ref)
+      |> serve_waiting_on_new_runner(runner)
+    else
+      nil -> state
+      {nil, state} -> state
+    end
+  end
+
+  defp serve_waiting_on_new_runner(%Pool{placement: :spread} = new_state, runner) do
     # pop waiting callers up to max_concurrency, but we must handle:
     # 1. the case where we have no waiting callers
     # 2. the case where we process a DOWN for the new runner as we pop DOWNs
