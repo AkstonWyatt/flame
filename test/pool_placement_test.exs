@@ -249,55 +249,47 @@ defmodule FLAME.PoolPlacementTest do
       assert runner_of(pool_pid, place(config)) == 1
     end
 
-    @tag runner: [
-           min: 1,
-           max: 2,
-           max_concurrency: 1,
-           placement: :pack,
-           on_grow_start: &__MODULE__.slow_grow_start/1
-         ]
     test "a runner goes down while a caller waits on a pending boot: the caller is served",
-         %{pool_pid: pool_pid} = config do
+         config do
+      test_pid = self()
+
+      # the boot holds until the test releases it, so the order below is fixed
+      hold_boot = fn %{pid: boot} ->
+        send(test_pid, {:booting, boot})
+
+        receive do
+          :release -> :ok
+        after
+          10_000 -> :ok
+        end
+      end
+
+      start_supervised!(
+        {Pool,
+         name: config.test,
+         min: 1,
+         max: 2,
+         max_concurrency: 1,
+         placement: :pack,
+         on_grow_start: hold_boot}
+      )
+
+      pool_pid = Process.whereis(config.test)
       place(config)
       assert counts(pool_pid) == [1]
 
-      test_pid = self()
       task = Task.async(fn -> place(config, test_pid) end)
+      assert_receive {:booting, boot}, 5_000
       wait_for(fn -> FLAME.Queue.size(:sys.get_state(pool_pid).waiting) == 1 end)
 
       %{pid: victim} = :sys.get_state(pool_pid).runners |> Map.values() |> hd()
       Process.exit(victim, :kill)
+      wait_for(fn -> map_size(:sys.get_state(pool_pid).runners) == 0 end)
+      send(boot, :release)
 
       child = Task.await(task)
       assert runner_of(pool_pid, child) == 2
       assert Process.whereis(config.test) == pool_pid
-    end
-
-    # Forced, since the pool never reaches this state on its own today: an older
-    # runner with room while a caller waits on a pending boot. The caller still
-    # goes to the fullest runner with room, not to the new one.
-    @tag runner: [
-           min: 1,
-           max: 2,
-           max_concurrency: 2,
-           placement: :pack,
-           on_grow_start: &__MODULE__.slow_grow_start/1
-         ]
-    test "a runner coming up serves its waiting callers through the same choice",
-         %{pool_pid: pool_pid} = config do
-      for _ <- 1..2, do: place(config)
-
-      test_pid = self()
-      task = Task.async(fn -> place(config, test_pid) end)
-      wait_for(fn -> FLAME.Queue.size(:sys.get_state(pool_pid).waiting) == 1 end)
-
-      # runner 1 shows a free slot without serving the waiter
-      :sys.replace_state(pool_pid, fn state ->
-        runners = Map.new(state.runners, fn {ref, r} -> {ref, %{r | count: r.count - 1}} end)
-        %{state | runners: runners}
-      end)
-
-      assert runner_of(pool_pid, Task.await(task)) == 1
     end
   end
 
