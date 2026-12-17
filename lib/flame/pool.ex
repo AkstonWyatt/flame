@@ -34,8 +34,11 @@ defmodule FLAME.Pool do
 
   See `start_link/1` for supported options.
 
+  `:max` and `:max_concurrency` can be changed on a running pool with
+  `update_limits/3`.
+
   ## TODO
-  [ ] interface to configure min/max at runtime
+  [ ] interface to configure min at runtime
 
   """
   use GenServer
@@ -102,6 +105,26 @@ defmodule FLAME.Pool do
   """
   def grow(name, timeout \\ :infinity) do
     GenServer.call(name, :grow, timeout)
+  end
+
+  @doc """
+  Changes `:max` and/or `:max_concurrency` on the running pool `name`.
+
+  `opts` takes `:max` (an integer of at least 1) and `:max_concurrency` (an
+  integer of at least 1, or `:infinity`). A key left out stays as it is. Any other
+  key or value returns `{:error, reason}` and changes nothing. Returns `:ok` on
+  success.
+
+  No runner is stopped and no child is moved. A runner already above a lowered
+  `:max_concurrency` keeps its work and takes no more until it falls below the
+  cap. Boots already in flight finish and count toward `:max`.
+
+  After a raise, callers already waiting are served on runners that now have room.
+  If waiting callers still have no room, one more runner is booted (through the
+  same debounced path as any demand boot) when `:max` allows it.
+  """
+  def update_limits(name, opts, timeout \\ 5_000) do
+    GenServer.call(name, {:update_limits, opts}, timeout)
   end
 
   def child_spec(opts) do
@@ -637,6 +660,65 @@ defmodule FLAME.Pool do
     else
       {ref, state} = start_async_boot(state, floor_runner_opts(state), :grow)
       {:noreply, %{state | growers: Map.put(state.growers, ref, from)}}
+    end
+  end
+
+  def handle_call({:update_limits, opts}, _from, %Pool{} = state) do
+    case validate_limits(opts) do
+      {:ok, limits} ->
+        state = struct!(state, limits)
+        state = serve_waiting_on_room(state)
+
+        state =
+          if has_unmet_servicable_demand?(state),
+            do: schedule_async_boot_runner(state),
+            else: state
+
+        {:reply, :ok, state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp validate_limits(opts) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      Enum.reduce_while(opts, {:ok, %{}}, fn
+        {:max, max}, {:ok, acc} when is_integer(max) and max >= 1 ->
+          {:cont, {:ok, Map.put(acc, :max, max)}}
+
+        {:max_concurrency, :infinity}, {:ok, acc} ->
+          {:cont, {:ok, Map.put(acc, :max_concurrency, :infinity)}}
+
+        {:max_concurrency, mc}, {:ok, acc} when is_integer(mc) and mc >= 1 ->
+          {:cont, {:ok, Map.put(acc, :max_concurrency, mc)}}
+
+        {key, value}, _acc when key in [:max, :max_concurrency] ->
+          {:halt, {:error, {:invalid_limit, key, value}}}
+
+        {key, _value}, _acc ->
+          {:halt, {:error, {:unknown_option, key}}}
+      end)
+    else
+      {:error, {:invalid_options, opts}}
+    end
+  end
+
+  defp validate_limits(opts), do: {:error, {:invalid_options, opts}}
+
+  # Serves waiting callers on runners that have room, through the same selector
+  # as every checkout, so no runner is taken past `:max_concurrency`. The runner
+  # is chosen before the caller is popped, so a caller is never taken off the
+  # queue without a runner to go to. Placement does not matter here.
+  defp serve_waiting_on_room(%Pool{} = state) do
+    with %RunnerState{} = runner <- select_runner(state),
+         {%WaitingState{} = next, state} <- pop_next_waiting_caller(state) do
+      state
+      |> reply_runner_checkout(runner, next.from, next.monitor_ref)
+      |> serve_waiting_on_room()
+    else
+      nil -> state
+      {nil, state} -> state
     end
   end
 
