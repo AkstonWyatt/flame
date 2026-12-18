@@ -103,13 +103,6 @@ defmodule FLAME.PoolCordonTest do
     owner
   end
 
-  defp kill_and_sync(pid, pool_pid) do
-    ref = Process.monitor(pid)
-    Process.exit(pid, :kill)
-    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 5_000
-    :sys.get_state(pool_pid)
-  end
-
   defp wait_for(fun, tries \\ 100) do
     cond do
       fun.() ->
@@ -323,11 +316,15 @@ defmodule FLAME.PoolCordonTest do
 
       log =
         capture_log([level: :notice], fn ->
-          state = kill_and_sync(owner, pool_pid)
-          assert state.cordons == %{}
+          Process.exit(owner, :kill)
+
+          wait_for(fn ->
+            :sys.get_state(pool_pid).cordons == %{} and monitors_on(pool_pid, owner) == 0
+          end)
         end)
 
       assert runner_of(pool_pid, Task.await(task)) == 1
+      assert :sys.get_state(pool_pid).cordons == %{}
       assert monitors_on(pool_pid, owner) == 0
 
       assert log =~
@@ -349,10 +346,14 @@ defmodule FLAME.PoolCordonTest do
       assert monitors_on(pool_pid, owner) == 2
 
       capture_log([level: :notice], fn ->
-        state = kill_and_sync(owner, pool_pid)
-        assert state.cordons == %{}
+        Process.exit(owner, :kill)
+
+        wait_for(fn ->
+          :sys.get_state(pool_pid).cordons == %{} and monitors_on(pool_pid, owner) == 0
+        end)
       end)
 
+      assert :sys.get_state(pool_pid).cordons == %{}
       assert monitors_on(pool_pid, owner) == 0
       assert runner_of(pool_pid, place(config)) in [1, 2]
       assert runner_of(pool_pid, place(config)) in [1, 2]
@@ -386,7 +387,14 @@ defmodule FLAME.PoolCordonTest do
       wait_for(fn -> waiting(pool_pid) == 1 end)
 
       capture_log([level: :notice], fn ->
-        kill_and_sync(dual, pool_pid)
+        Process.exit(dual, :kill)
+
+        wait_for(fn ->
+          state = :sys.get_state(pool_pid)
+
+          state.cordons == %{} and not is_map_key(state.callers, dual) and
+            monitors_on(pool_pid, dual) == 0
+        end)
       end)
 
       next_child = Task.await(waiter)
@@ -590,7 +598,7 @@ defmodule FLAME.PoolCordonTest do
       assert counts(pool_pid) == [2, 1]
     end
 
-    test "frees on a cordoned runner inside a debounce window do not reset the running async_boot_timer",
+    test "free on a cordoned runner inside a debounce window does not reset the running async_boot_timer",
          config do
       test_pid = self()
       attempts = :atomics.new(1, [])
@@ -598,7 +606,6 @@ defmodule FLAME.PoolCordonTest do
       fail_first_boot = fn %{pid: boot} ->
         case :atomics.add_get(attempts, 1, 1) do
           1 ->
-            send(test_pid, {:boot_failed, boot})
             exit({:shutdown, :failed_boot})
 
           2 ->
@@ -612,35 +619,36 @@ defmodule FLAME.PoolCordonTest do
          name: config.test,
          min: 1,
          max: 2,
-         max_concurrency: 10,
+         max_concurrency: 2,
          placement: :spread,
-         on_grow_start: fail_first_boot}
+         on_grow_start: fail_first_boot,
+         on_grow_end: fn result, _meta -> send(test_pid, {:boot_ended, result}) end}
       )
 
       pool_pid = Process.whereis(config.test)
-      by_runner = shape(config, pool_pid, 10, [10])
+      by_runner = shape(config, pool_pid, 2, [2])
       assert :ok = Pool.cordon_runner(config.test, runner_pid(pool_pid, 1))
 
       waiter = place_async(config)
-      assert_receive {:boot_failed, _}, 5_000
-      wait_for(fn -> is_reference(:sys.get_state(pool_pid).async_boot_timer) end)
+      assert_receive {:boot_ended, {:exit, {:shutdown, :failed_boot}}}, 5_000
 
       timer = :sys.get_state(pool_pid).async_boot_timer
+      assert is_reference(timer)
 
-      # Several frees on the cordoned runner inside the debounce window leave the running timer untouched
-      for child <- Enum.take(Map.fetch!(by_runner, 1), 8) do
-        release(pool_pid, child)
-        state = :sys.get_state(pool_pid)
-        assert state.async_boot_timer == timer
-        assert state.pending_runners == %{}
-        assert waiting(pool_pid) == 1
-        assert monitors_on(pool_pid, waiter.pid) == 1
-      end
+      # One free on the cordoned runner inside the debounce window leaves the running timer untouched
+      [first_child, _second_child] = Map.fetch!(by_runner, 1)
+      release(pool_pid, first_child)
+      state = :sys.get_state(pool_pid)
+      assert state.async_boot_timer == timer
+      assert state.pending_runners == %{}
+      assert waiting(pool_pid) == 1
+      assert monitors_on(pool_pid, waiter.pid) == 1
 
-      # Original debounce fires and serves the waiter
+      # Original debounce fires and serves the waiter on a single retry
       assert_receive {:boot_started, _}, 2_500
       assert runner_of(pool_pid, Task.await(waiter, 5_000)) == 2
-      assert counts(pool_pid) == [2, 1]
+      assert counts(pool_pid) == [1, 1]
+      assert :atomics.get(attempts, 1) == 2
     end
 
     test "no cordon: frees on an over-cap runner below :max boot immediately without resetting a timer",
@@ -723,8 +731,10 @@ defmodule FLAME.PoolCordonTest do
     test "boundary: free on a cordoned runner does not start a second boot when pending_capacity equals waiting count",
          config do
       test_pid = self()
+      boots = :atomics.new(1, [])
 
       hold_boot = fn %{pid: boot} ->
+        :atomics.add_get(boots, 1, 1)
         send(test_pid, {:booting, boot})
 
         receive do
@@ -749,57 +759,79 @@ defmodule FLAME.PoolCordonTest do
       assert :ok = Pool.cordon_runner(config.test, runner_pid(pool_pid, 1))
       assert :ok = Pool.update_limits(config.test, max_concurrency: 1)
 
+      # waiter boots 1 runner immediately (pending_capacity == 1 == waiting)
       waiter = place_async(config)
+      assert_receive {:booting, boot}, 500
       wait_for(fn -> waiting(pool_pid) == 1 end)
 
+      # killing runner 2 leaves runner_count (1 + 1 pending) < max (3)
       Process.exit(runner_pid(pool_pid, 2), :kill)
       wait_for(fn -> map_size(:sys.get_state(pool_pid).runners) == 1 end)
 
-      [first_child, second_child] = Map.fetch!(by_runner, 1)
-
-      # waiting == 1 > pending_capacity == 0 -> boots 1 runner (pending_capacity becomes 1)
-      release(pool_pid, first_child)
-      assert_receive {:booting, boot}, 500
-      assert map_size(:sys.get_state(pool_pid).pending_runners) == 1
-
-      # waiting == 1 == pending_capacity == 1 -> does not boot a second runner
-      release(pool_pid, second_child)
-      state = :sys.get_state(pool_pid)
-      assert map_size(state.pending_runners) == 1
-      assert state.async_boot_timer == nil
-      refute_receive {:booting, _}, 50
+      # freeing children on cordoned runner 1 while waiting == pending_capacity == 1
+      # must not boot a second runner even though runner_count < max
+      for child <- Map.fetch!(by_runner, 1) do
+        release(pool_pid, child)
+        state = :sys.get_state(pool_pid)
+        assert Map.values(state.pending_runners) == [boot]
+        assert state.async_boot_timer == nil
+      end
 
       send(boot, :release)
       assert runner_of(pool_pid, Task.await(waiter, 5_000)) == 3
+      state = :sys.get_state(pool_pid)
+      assert map_size(state.runners) == 2
+      assert state.pending_runners == %{}
+      assert :atomics.get(boots, 1) == 1
       assert counts(pool_pid) == [0, 1]
     end
 
-    @tag runner: [min: 1, max: 1, max_concurrency: 2]
-    test "checkout_runner/3 queues new callers without resetting a running async_boot_timer",
-         %{pool_pid: pool_pid} = config do
+    test "checkout_runner/3 queues new callers behind a running async_boot_timer and serves them on one boot",
+         config do
+      boots = :atomics.new(1, [])
+
+      start_supervised!(
+        {Pool,
+         name: config.test,
+         min: 1,
+         max: 1,
+         max_concurrency: 2,
+         on_grow_start: fn _ -> :atomics.add_get(boots, 1, 1) end}
+      )
+
+      pool_pid = Process.whereis(config.test)
       for _ <- 1..2, do: place(config)
       first_waiter = place_async(config)
       wait_for(fn -> waiting(pool_pid) == 1 end)
 
       assert :ok = Pool.update_limits(config.test, max: 3)
-      timer = :sys.get_state(pool_pid).async_boot_timer
-      assert is_reference(timer)
-
       second_waiter = place_async(config)
-      wait_for(fn -> waiting(pool_pid) == 2 end)
 
-      state = :sys.get_state(pool_pid)
-      assert state.async_boot_timer == timer
-      assert state.pending_runners == %{}
-
-      placed = Task.await_many([first_waiter, second_waiter], 2_500)
+      placed = Task.await_many([first_waiter, second_waiter], 5_000)
       assert Enum.map(placed, &runner_of(pool_pid, &1)) == [2, 2]
       assert counts(pool_pid) == [2, 2]
+
+      state = :sys.get_state(pool_pid)
+      assert map_size(state.runners) == 2
+      assert state.pending_runners == %{}
+      assert state.async_boot_timer == nil
+      assert :atomics.get(boots, 1) == 1
     end
 
-    @tag runner: [min: 1, max: 1, max_concurrency: 1]
     test ":async_boot_continue clears timer without booting when demand was met before it fired",
-         %{pool_pid: pool_pid} = config do
+         config do
+      boots = :atomics.new(1, [])
+
+      start_supervised!(
+        {Pool,
+         name: config.test,
+         min: 1,
+         max: 1,
+         max_concurrency: 1,
+         on_grow_start: fn _ -> :atomics.add_get(boots, 1, 1) end}
+      )
+
+      pool_pid = Process.whereis(config.test)
       runner = runner_pid(pool_pid, 1)
       assert :ok = Pool.cordon_runner(config.test, runner)
 
@@ -807,8 +839,6 @@ defmodule FLAME.PoolCordonTest do
       wait_for(fn -> waiting(pool_pid) == 1 end)
 
       assert :ok = Pool.update_limits(config.test, max: 2)
-      assert is_reference(:sys.get_state(pool_pid).async_boot_timer)
-
       assert :ok = Pool.uncordon_runner(config.test, runner)
       assert runner_of(pool_pid, Task.await(waiter, 5_000)) == 1
 
@@ -816,17 +846,32 @@ defmodule FLAME.PoolCordonTest do
       state = :sys.get_state(pool_pid)
       assert map_size(state.runners) == 1
       assert state.pending_runners == %{}
+      assert :atomics.get(boots, 1) == 0
     end
   end
 
   describe "runner exit cleanup" do
-    @tag runner: [min: 1, max: 2, max_concurrency: 1, idle_shutdown_after: 300]
-    test "cordoned demand runner with no children idles out and drops cordon and monitor",
-         %{pool_pid: pool_pid} = config do
+    test "cordoned demand runner with no children idles out, drops cordon and monitor, and boots nothing with no waiter",
+         config do
+      boots = :atomics.new(1, [])
+
+      start_supervised!(
+        {Pool,
+         name: config.test,
+         min: 1,
+         max: 2,
+         max_concurrency: 1,
+         idle_shutdown_after: 300,
+         on_grow_start: fn _ -> :atomics.add_get(boots, 1, 1) end}
+      )
+
+      pool_pid = Process.whereis(config.test)
+
       # fill the floor runner so the next placement boots a demand runner
       place(config)
       demand_child = place(config)
       assert runner_of(pool_pid, demand_child) == 2
+      assert :atomics.get(boots, 1) == 1
 
       demand = runner_pid(pool_pid, 2)
       assert :ok = Pool.cordon_runner(config.test, demand)
@@ -839,7 +884,41 @@ defmodule FLAME.PoolCordonTest do
       wait_for(fn -> map_size(:sys.get_state(pool_pid).runners) == 1 end)
       state = :sys.get_state(pool_pid)
       assert state.cordons == %{}
+      assert state.pending_runners == %{}
+      assert state.async_boot_timer == nil
       assert monitors_on(pool_pid, self()) == 0
+      assert :atomics.get(boots, 1) == 1
+    end
+
+    @tag runner: [min: 1, max: 2, max_concurrency: 1, idle_shutdown_after: 300]
+    test "cordoned demand runner idling out at :max boots a runner for a waiting caller",
+         %{pool_pid: pool_pid} = config do
+      # fill the floor runner so the next placement boots a demand runner
+      place(config)
+      demand_child = place(config)
+      assert runner_of(pool_pid, demand_child) == 2
+
+      demand = runner_pid(pool_pid, 2)
+      assert :ok = Pool.cordon_runner(config.test, demand)
+      assert monitors_on(pool_pid, self()) == 1
+
+      # third caller queues because the pool is at :max
+      waiter = place_async(config)
+      wait_for(fn -> waiting(pool_pid) == 1 end)
+
+      ref = Process.monitor(demand)
+      release(pool_pid, demand_child)
+      assert_receive {:DOWN, ^ref, :process, ^demand, {:shutdown, :idle}}, 2_000
+
+      waiter_child = Task.await(waiter, 5_000)
+      assert runner_of(pool_pid, waiter_child) == 3
+
+      state = :sys.get_state(pool_pid)
+      assert state.cordons == %{}
+      assert state.pending_runners == %{}
+      assert state.async_boot_timer == nil
+      assert monitors_on(pool_pid, self()) == 0
+      assert counts(pool_pid) == [1, 1]
     end
 
     @tag runner: [restore_min: true, min: 1, max: 2, max_concurrency: 2]

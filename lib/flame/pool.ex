@@ -1438,10 +1438,21 @@ defmodule FLAME.Pool do
 
     state =
       case state.runners do
-        # A runner that idled out was meant to go; only an unexpected exit is replaced.
-        %{^ref => _} when reason == {:shutdown, :idle} -> drop_child_runner(state, ref)
-        %{^ref => _} -> state |> drop_child_runner(ref) |> schedule_restore_min()
-        %{} -> state
+        # A runner that idled out was meant to go; only an unexpected exit is replaced
+        # for `:min`. A cordoned runner can still idle out while callers are waiting
+        # at `:max`, so check for serviceable demand once the slot is free.
+        %{^ref => _} when reason == {:shutdown, :idle} ->
+          state = drop_child_runner(state, ref)
+
+          if is_nil(state.async_boot_timer) and has_unmet_servicable_demand?(state),
+            do: async_boot_runner(state),
+            else: state
+
+        %{^ref => _} ->
+          state |> drop_child_runner(ref) |> schedule_restore_min()
+
+        %{} ->
+          state
       end
 
     case state.pending_runners do
