@@ -1394,14 +1394,10 @@ defmodule FLAME.Pool do
         end
 
       nil ->
-        if has_unmet_servicable_demand?(state),
-          do: schedule_async_boot_runner(state),
+        if is_nil(state.async_boot_timer) and has_unmet_servicable_demand?(state),
+          do: async_boot_runner(state),
           else: state
     end
-  end
-
-  defp drop_owner_cordons(%Pool{cordons: cordons} = state, _ref) when map_size(cordons) == 0 do
-    state
   end
 
   defp drop_owner_cordons(%Pool{cordons: cordons} = state, ref) do
