@@ -1394,31 +1394,40 @@ defmodule FLAME.Pool do
         end
 
       nil ->
-        if is_nil(state.async_boot_timer) and has_unmet_servicable_demand?(state),
-          do: async_boot_runner(state),
-          else: state
+        boot_for_waiting_callers(state)
     end
   end
 
+  defp boot_for_waiting_callers(%Pool{} = state) do
+    if is_nil(state.async_boot_timer) and has_unmet_servicable_demand?(state),
+      do: async_boot_runner(state),
+      else: state
+  end
+
   defp drop_owner_cordons(%Pool{cordons: cordons} = state, ref) do
-    {dropped, remaining} =
-      Enum.split_with(cordons, fn {_runner_ref, %{monitor: monitor}} -> monitor == ref end)
+    owner_pid =
+      Enum.find_value(cordons, fn
+        {_runner_ref, %{monitor: ^ref, owner: owner_pid}} -> owner_pid
+        _ -> nil
+      end)
 
-    case dropped do
-      [] ->
-        state
+    if is_nil(owner_pid) do
+      state
+    else
+      {dropped, remaining} =
+        Enum.split_with(cordons, fn {_runner_ref, %{owner: owner}} -> owner == owner_pid end)
 
-      [_ | _] ->
-        Enum.each(dropped, fn {runner_ref, %{owner: owner_pid}} ->
-          %RunnerState{pid: runner_pid} = Map.fetch!(state.runners, runner_ref)
+      Enum.each(dropped, fn {runner_ref, %{monitor: monitor}} ->
+        if monitor != ref, do: Process.demonitor(monitor, [:flush])
+        %RunnerState{pid: runner_pid} = Map.fetch!(state.runners, runner_ref)
 
-          Logger.notice(
-            "FLAME pool #{inspect(state.name)} dropped cordon on runner #{inspect(runner_pid)} " <>
-              "after owner #{inspect(owner_pid)} exited"
-          )
-        end)
+        Logger.notice(
+          "FLAME pool #{inspect(state.name)} dropped cordon on runner #{inspect(runner_pid)} " <>
+            "after owner #{inspect(owner_pid)} exited"
+        )
+      end)
 
-        serve_waiting_on_room(%{state | cordons: Map.new(remaining)})
+      serve_waiting_on_room(%{state | cordons: Map.new(remaining)})
     end
   end
 
@@ -1439,17 +1448,17 @@ defmodule FLAME.Pool do
     state =
       case state.runners do
         # A runner that idled out was meant to go; only an unexpected exit is replaced
-        # for `:min`. A cordoned runner can still idle out while callers are waiting
-        # at `:max`, so check for serviceable demand once the slot is free.
+        # for `:min`. Either way, a runner leaving frees a slot below `:max`, so check
+        # for serviceable demand before scheduling `:min` restore so a demand boot
+        # filling the floor is counted and never doubled by a restore.
         %{^ref => _} when reason == {:shutdown, :idle} ->
-          state = drop_child_runner(state, ref)
-
-          if is_nil(state.async_boot_timer) and has_unmet_servicable_demand?(state),
-            do: async_boot_runner(state),
-            else: state
+          state |> drop_child_runner(ref) |> boot_for_waiting_callers()
 
         %{^ref => _} ->
-          state |> drop_child_runner(ref) |> schedule_restore_min()
+          state
+          |> drop_child_runner(ref)
+          |> boot_for_waiting_callers()
+          |> schedule_restore_min()
 
         %{} ->
           state
