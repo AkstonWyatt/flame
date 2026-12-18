@@ -37,6 +37,37 @@ defmodule FLAME.Pool do
   `:max` and `:max_concurrency` can be changed on a running pool with
   `update_limits/3`.
 
+  ## Cordoning runners
+
+  A runner can be fenced off from new checkouts with `cordon_runner/3` and
+  opened again with `uncordon_runner/3`.
+
+  A cordon stops new checkouts, not ones already granted: a checkout granted
+  just before the cordon can still start its child after `cordon_runner/3`
+  returns. Existing children stay on the runner, and nothing is booted, stopped
+  or moved by cordoning.
+
+  A cordoned runner idles out under its own idle rule: a demand-booted runner
+  uses `:idle_shutdown_after`, while a `:min` or `grow/2` runner uses
+  `:min_idle_shutdown_after` (default `:infinity`), so it stays up until
+  uncordoned or its owner exits.
+
+  A cordoned runner still counts toward `:max` and its children stay counted
+  against `:max_concurrency`. When the other runners are full and `:max` has
+  not been reached, the pool boots another runner; at `:max`, callers wait.
+
+  The calling process is the cordon's owner. Another process may uncordon the
+  runner, and the owner is not notified when that happens. An owner moving work
+  off a runner should re-assert ownership with `cordon_runner/3` (which is
+  idempotent for the owner) before each move and stop on
+  `{:error, :already_cordoned}` or `{:error, :not_found}`.
+
+  `cordon_runner/3` and `uncordon_runner/3` are `GenServer.call/3` calls to the
+  pool: a call that times out may still be applied afterwards, and a call to a
+  pool that is not running exits like any other pool call. Cordons live in the
+  pool process, so a pool restart drops every cordon. A cordon whose owner is
+  on another node drops on a network split like any owner exit.
+
   ## TODO
   [ ] interface to configure min at runtime
 
@@ -71,6 +102,7 @@ defmodule FLAME.Pool do
             callers: %{},
             waiting: Queue.new(),
             runners: %{},
+            cordons: %{},
             pending_runners: %{},
             runner_opts: [],
             on_grow_start: nil,
@@ -125,6 +157,42 @@ defmodule FLAME.Pool do
   """
   def update_limits(name, opts, timeout \\ 5_000) do
     GenServer.call(name, {:update_limits, opts}, timeout)
+  end
+
+  @doc """
+  Fences `runner_pid` off from new checkouts in `pool`.
+
+  The runner keeps the children and checkouts it already has, still counts
+  toward `:max`, and still counts its checkouts against `:max_concurrency`.
+  Nothing is booted, stopped or moved.
+
+  The calling process becomes the cordon's owner and is monitored by the pool.
+  If the owner exits, the cordon is dropped and waiting callers are served.
+
+  Returns:
+
+    * `:ok` if the runner was cordoned, or was already cordoned by the calling
+      process (idempotent, taking no extra monitor)
+    * `{:error, :already_cordoned}` if another process holds the cordon
+    * `{:error, :not_found}` if `pool` does not hold `runner_pid`
+
+  """
+  def cordon_runner(pool, runner_pid, timeout \\ 5_000) when is_pid(runner_pid) do
+    GenServer.call(pool, {:cordon_runner, runner_pid}, timeout)
+  end
+
+  @doc """
+  Removes the cordon from `runner_pid` in `pool` so it accepts new checkouts
+  again, and serves waiting callers that now fit.
+
+  Any process may uncordon a runner. When the caller is not the cordon's owner,
+  the pool logs at `:notice`.
+
+  Returns `:ok`, or `{:error, :not_cordoned}` when the runner is not cordoned
+  or `pool` does not hold `runner_pid`.
+  """
+  def uncordon_runner(pool, runner_pid, timeout \\ 5_000) when is_pid(runner_pid) do
+    GenServer.call(pool, {:uncordon_runner, runner_pid}, timeout)
   end
 
   def child_spec(opts) do
@@ -681,6 +749,54 @@ defmodule FLAME.Pool do
     end
   end
 
+  def handle_call({:cordon_runner, runner_pid}, {caller_pid, _tag}, %Pool{} = state) do
+    case find_runner_ref(state, runner_pid) do
+      nil ->
+        {:reply, {:error, :not_found}, state}
+
+      runner_ref ->
+        case state.cordons do
+          %{^runner_ref => %{owner: ^caller_pid}} ->
+            {:reply, :ok, state}
+
+          %{^runner_ref => _other} ->
+            {:reply, {:error, :already_cordoned}, state}
+
+          %{} ->
+            monitor = Process.monitor(caller_pid)
+            cordon = %{owner: caller_pid, monitor: monitor}
+            {:reply, :ok, %{state | cordons: Map.put(state.cordons, runner_ref, cordon)}}
+        end
+    end
+  end
+
+  def handle_call({:uncordon_runner, runner_pid}, {caller_pid, _tag}, %Pool{} = state) do
+    with runner_ref when is_reference(runner_ref) <- find_runner_ref(state, runner_pid),
+         {%{owner: owner, monitor: monitor}, cordons} <- Map.pop(state.cordons, runner_ref) do
+      Process.demonitor(monitor, [:flush])
+
+      if caller_pid != owner do
+        Logger.notice(
+          "FLAME pool #{inspect(state.name)} uncordoned runner #{inspect(runner_pid)} " <>
+            "by #{inspect(caller_pid)} (owned by #{inspect(owner)})"
+        )
+      end
+
+      state = serve_waiting_on_room(%{state | cordons: cordons})
+      {:reply, :ok, state}
+    else
+      _ ->
+        {:reply, {:error, :not_cordoned}, state}
+    end
+  end
+
+  defp find_runner_ref(%Pool{runners: runners}, runner_pid) do
+    Enum.find_value(runners, fn
+      {ref, %RunnerState{pid: ^runner_pid}} -> ref
+      _ -> nil
+    end)
+  end
+
   defp validate_limits(opts) when is_list(opts) do
     if Keyword.keyword?(opts) do
       Enum.reduce_while(opts, {:ok, %{}}, fn
@@ -730,7 +846,8 @@ defmodule FLAME.Pool do
     Queue.size(waiting)
   end
 
-  # The runner the next checkout goes to, or `nil` when no runner has room.
+  # The runner the next checkout goes to, or `nil` when no uncordoned runner has
+  # room. Cordoned runners are excluded first.
   #
   # `:spread` is upstream's rule, unchanged: the runner with the fewest checkouts,
   # if it has room.
@@ -740,18 +857,21 @@ defmodule FLAME.Pool do
   # full runner while another had room.
   #
   # `count < :infinity` holds for any count (a number sorts before an atom), so
-  # with an `:infinity` `:max_concurrency` every runner has room.
+  # with an `:infinity` `:max_concurrency` every uncordoned runner has room.
   defp select_runner(%Pool{placement: :spread} = state) do
-    if map_size(state.runners) == 0 do
+    runners = Map.drop(state.runners, Map.keys(state.cordons))
+
+    if map_size(runners) == 0 do
       nil
     else
-      {_ref, min} = Enum.min_by(state.runners, fn {_, %RunnerState{count: count}} -> count end)
+      {_ref, min} = Enum.min_by(runners, fn {_, %RunnerState{count: count}} -> count end)
       if min.count < state.max_concurrency, do: min
     end
   end
 
   defp select_runner(%Pool{placement: :pack} = state) do
     state.runners
+    |> Map.drop(Map.keys(state.cordons))
     |> Map.values()
     |> Enum.filter(&(&1.count < state.max_concurrency))
     |> Enum.min_by(&{-&1.count, &1.seq}, fn -> nil end)
@@ -841,13 +961,13 @@ defmodule FLAME.Pool do
     end
   end
 
-  defp checkout_runner(%Pool{} = state, deadline, from, monitor_ref \\ nil) do
+  defp checkout_runner(%Pool{} = state, deadline, from) do
     runner = select_runner(state)
     runner_count = runner_count(state)
 
     cond do
       runner ->
-        reply_runner_checkout(state, runner, from, monitor_ref)
+        reply_runner_checkout(state, runner, from, nil)
 
       runner_count < state.max ->
         if state.async_boot_timer ||
@@ -1208,6 +1328,9 @@ defmodule FLAME.Pool do
     %{^runner_ref => %RunnerState{}} = state.runners
     Process.demonitor(runner_ref, [:flush])
 
+    {cordon, cordons} = Map.pop(state.cordons, runner_ref)
+    if cordon, do: Process.demonitor(cordon.monitor, [:flush])
+
     # kill all callers that still had a checkout for this runner
     new_state =
       Enum.reduce(state.callers, state, fn
@@ -1220,7 +1343,11 @@ defmodule FLAME.Pool do
           acc
       end)
 
-    maybe_on_shrink(%{new_state | runners: Map.delete(new_state.runners, runner_ref)})
+    maybe_on_shrink(%{
+      new_state
+      | runners: Map.delete(new_state.runners, runner_ref),
+        cordons: cordons
+    })
   end
 
   defp drop_caller(%Pool{} = state, caller_pid, %Caller{} = caller) when is_pid(caller_pid) do
@@ -1256,13 +1383,46 @@ defmodule FLAME.Pool do
   end
 
   defp call_next_waiting_caller(%Pool{} = state) do
-    case pop_next_waiting_caller(state) do
-      {nil, new_state} ->
-        new_state
+    case select_runner(state) do
+      %RunnerState{} = runner ->
+        case pop_next_waiting_caller(state) do
+          {nil, new_state} ->
+            new_state
 
-      {%WaitingState{} = first, new_state} ->
-        # checkout_runner will borrow already running monitor
-        checkout_runner(new_state, first.deadline, first.from, first.monitor_ref)
+          {%WaitingState{} = first, new_state} ->
+            reply_runner_checkout(new_state, runner, first.from, first.monitor_ref)
+        end
+
+      nil ->
+        if has_unmet_servicable_demand?(state),
+          do: schedule_async_boot_runner(state),
+          else: state
+    end
+  end
+
+  defp drop_owner_cordons(%Pool{cordons: cordons} = state, _ref) when map_size(cordons) == 0 do
+    state
+  end
+
+  defp drop_owner_cordons(%Pool{cordons: cordons} = state, ref) do
+    {dropped, remaining} =
+      Enum.split_with(cordons, fn {_runner_ref, %{monitor: monitor}} -> monitor == ref end)
+
+    case dropped do
+      [] ->
+        state
+
+      [_ | _] ->
+        Enum.each(dropped, fn {runner_ref, %{owner: owner_pid}} ->
+          %RunnerState{pid: runner_pid} = Map.fetch!(state.runners, runner_ref)
+
+          Logger.notice(
+            "FLAME pool #{inspect(state.name)} dropped cordon on runner #{inspect(runner_pid)} " <>
+              "after owner #{inspect(owner_pid)} exited"
+          )
+        end)
+
+        serve_waiting_on_room(%{state | cordons: Map.new(remaining)})
     end
   end
 
@@ -1277,6 +1437,8 @@ defmodule FLAME.Pool do
         %{} ->
           state
       end
+
+    state = drop_owner_cordons(state, ref)
 
     state =
       case state.runners do
@@ -1383,6 +1545,8 @@ defmodule FLAME.Pool do
     end
   end
 
+  # Bypasses `select_runner/1`; this is safe only because a runner that has just
+  # booted cannot be cordoned yet.
   defp serve_waiting_on_new_runner(%Pool{placement: :spread} = new_state, runner) do
     # pop waiting callers up to max_concurrency, but we must handle:
     # 1. the case where we have no waiting callers
